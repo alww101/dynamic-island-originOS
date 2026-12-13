@@ -32,3 +32,11 @@ jobs:
 
       - name: Test and build
         run: bash ./gradlew --no-daemon testFullDebugUnitTest assembleFullDebug assembleLiteDebug
+
+      - name: Upload installable debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: Island-OriginOS-debug-APKs
+          path: app/build/outputs/apk/**/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
