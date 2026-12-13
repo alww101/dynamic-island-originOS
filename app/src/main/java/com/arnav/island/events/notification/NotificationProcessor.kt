@@ -164,13 +164,13 @@ class NotificationProcessor(
 
         val content = extractContent(n)
         if (content.title.isBlank() && content.text.isBlank()) return
-        val hash = (content.title + '\u0000' + content.text).hashCode()
+        val hash = (content.title + '\u0000' + content.text + content.messageIdentity).hashCode()
         val previous = seen[sbn.key]
         if (previous == hash) return
         seen[sbn.key] = hash
         val id = alertId(sbn.key)
         val isUpdate = previous != null
-        if (isUpdate && n.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0 && engine.current().toast?.id != id) return
+        if (isUpdate && !content.isConversation && n.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0 && engine.current().toast?.id != id) return
 
         // The user's per-channel lock screen choice overrides what the app declared.
         val visibility = ranking?.lockscreenVisibilityOverride
@@ -243,6 +243,8 @@ class NotificationProcessor(
                 }
             }
             val actions = listOfNotNull(reply) + otherActions
+            // Icon loading can finish after a newer post or a removal for the same key.
+            if (seen[key] != hash) return@launch
             engine.post(
                 IslandEvent(
                     id = id,
@@ -291,6 +293,7 @@ class NotificationProcessor(
         val isConversation: Boolean,
         val conversationKey: String,
         val personIcon: Icon?,
+        val messageIdentity: String,
         /** Most recent distinct senders of a group conversation, newest first. */
         val senders: List<Sender> = emptyList(),
         val senderCount: Int = 0,
@@ -331,11 +334,13 @@ class NotificationProcessor(
         var personIcon: Icon? = null
         var senders = emptyList<Sender>()
         var senderCount = 0
+        var messageIdentity = ""
         val messaging = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(n)
         val messages = messaging?.messages.orEmpty()
         if (messaging != null && messages.isNotEmpty()) {
             isConversation = true
             val last = messages.last()
+            messageIdentity = "${last.timestamp}:${messages.size}"
             val sender = last.person?.name?.toString()
             val group = messaging.isGroupConversation
             text = if (group && !sender.isNullOrBlank()) "$sender: ${last.text}" else last.text?.toString().orEmpty()
@@ -356,7 +361,7 @@ class NotificationProcessor(
                 senders = distinct.take(MAX_SENDERS).map { Sender(it.name.toString(), it.icon?.toIcon(context)) }
             }
         }
-        return Content(title.trim(), text.trim(), extra.filter { it.isNotBlank() }, isConversation, conversationKey, personIcon, senders, senderCount)
+        return Content(title.trim(), text.trim(), extra.filter { it.isNotBlank() }, isConversation, conversationKey, personIcon, messageIdentity, senders, senderCount)
     }
 
     // ---------------------------------------------------------------------------------------------
