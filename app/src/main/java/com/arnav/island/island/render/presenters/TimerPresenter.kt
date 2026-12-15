@@ -68,7 +68,7 @@ class TimerPresenter(rc: RenderContext) : Presenter(rc) {
         val first = pad + dp(22f)
         addCircleTarget(ACTION_TOGGLE, action(ACTION_TOGGLE), first, buttonsY, dp(24f))
         addCircleTarget(ACTION_SECONDARY, action(ACTION_SECONDARY), first + dp(54f), buttonsY, dp(24f))
-        if (!isStopwatch) {
+        if (!isStopwatch && action(ACTION_ADD) != null) {
             val l = first + dp(54f) + dp(32f)
             addTarget(ACTION_ADD, action(ACTION_ADD), l, buttonsY - dp(18f), l + dp(66f), buttonsY + dp(18f))
         }
@@ -264,11 +264,16 @@ class TimerPresenter(rc: RenderContext) : Presenter(rc) {
         rc.glyphs.drawPlayPause(canvas, first, buttonsY, dp(22f) * s, if (t.isPaused) 0f else 1f, accent, alpha)
         drawCircleButton(canvas, ACTION_SECONDARY, Glyph.CLOSE, first + dp(54f), buttonsY, dp(22f), ActionStyle.DEFAULT, alpha, glyphScale = 0.42f)
         val l = first + dp(54f) + dp(32f)
-        drawPillButton(canvas, ACTION_ADD, "+1:00", l, buttonsY - dp(18f), l + dp(66f), buttonsY + dp(18f), ActionStyle.DEFAULT, alpha)
+        val timeLeft = if (action(ACTION_ADD) != null) {
+            drawPillButton(canvas, ACTION_ADD, "+1:00", l, buttonsY - dp(18f), l + dp(66f), buttonsY + dp(18f), ActionStyle.DEFAULT, alpha)
+            l + dp(66f)
+        } else {
+            first + dp(88f)
+        }
 
         canvas.save()
         canvas.scale(pulse, pulse, w - pad, buttonsY)
-        drawBigTime(canvas, Formatters.countdown(t.remainingAt(now)), w - pad, l + dp(66f), color, alpha, direction = -1, roll = true)
+        drawBigTime(canvas, Formatters.countdown(t.remainingAt(now)), w - pad, timeLeft, color, alpha, direction = -1, roll = true)
         canvas.restore()
     }
 
