@@ -8,6 +8,12 @@ import android.app.Person
 import android.content.Context
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Chronometer
+import android.widget.FrameLayout
+import android.widget.TextView
 import android.service.notification.NotificationListenerService
 import android.service.notification.NotificationListenerService.Ranking
 import android.service.notification.NotificationListenerService.RankingMap
@@ -32,9 +38,11 @@ import com.arnav.island.events.NavigationPayload
 import com.arnav.island.events.NotificationPayload
 import com.arnav.island.events.NotificationPrivacy
 import com.arnav.island.events.ProgressPayload
+import com.arnav.island.events.TimerPayload
 import com.arnav.island.events.navigation.NavigationRegistry
 import com.arnav.island.island.render.presenters.CallPresenter
 import com.arnav.island.island.render.presenters.NotificationPresenter
+import com.arnav.island.island.render.presenters.TimerPresenter
 import com.arnav.island.settings.reply.ReplyRequest
 import com.arnav.island.storage.IslandSettings
 import com.arnav.island.util.AppInfoCache
@@ -66,6 +74,7 @@ class NotificationProcessor(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?) = size > 96
     }
     private val lastProgress = HashMap<String, Float>()
+    private val originTimerTotals = HashMap<String, Long>()
 
     val isConnected: Boolean get() = listener != null
 
@@ -75,7 +84,8 @@ class NotificationProcessor(
 
     fun detach() {
         listener = null
-        engine.removeWhere { it.source == EventSource.CALL || it.source == EventSource.NAVIGATION || it.source == EventSource.PROGRESS }
+        engine.removeWhere { it.source == EventSource.CALL || it.source == EventSource.NAVIGATION || it.source == EventSource.PROGRESS || it.id.startsWith("origin-timer:") }
+        originTimerTotals.clear()
     }
 
     fun onPosted(sbn: StatusBarNotification, rankingMap: RankingMap?, initialScan: Boolean) {
@@ -87,6 +97,7 @@ class NotificationProcessor(
         val rule = s.ruleFor(sbn.packageName)
 
         when {
+            isOriginClockTimer(sbn) -> if (rule.notifications) handleOriginClockTimer(sbn)
             isCall(n) -> if (s.callsEnabled) handleCall(sbn)
             NavigationRegistry.providerFor(sbn) != null -> if (s.navigationEnabled && rule.notifications) handleNavigation(sbn)
             isLiveUpdate(sbn) -> if (s.liveUpdatesEnabled && rule.notifications) handleLiveUpdate(sbn, s)
@@ -100,6 +111,8 @@ class NotificationProcessor(
         engine.remove(callId(key))
         engine.remove(navId(key))
         engine.remove(liveId(key))
+        engine.remove(originTimerId(key))
+        originTimerTotals.remove(key)
         lastProgress.remove(key)?.let { last ->
             engine.remove(progressId(key))
             val finished = last >= 0.97f && reason != NotificationListenerService.REASON_CANCEL && reason != NotificationListenerService.REASON_USER_STOPPED
@@ -144,6 +157,85 @@ class NotificationProcessor(
         map ?: return null
         val r = Ranking()
         return if (map.getRanking(key, r)) r else null
+    }
+
+    /** OriginOS Clock publishes timer 999 as a low-importance ongoing custom notification. */
+    private fun isOriginClockTimer(sbn: StatusBarNotification): Boolean =
+        sbn.packageName == ORIGIN_CLOCK_PACKAGE && sbn.id == ORIGIN_TIMER_ID &&
+            sbn.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()?.lowercase() in
+            setOf("таймер", "timer")
+
+    private fun handleOriginClockTimer(sbn: StatusBarNotification) {
+        val n = sbn.notification
+        val key = sbn.key
+        val actions = n.actions.orEmpty()
+        fun title(action: Notification.Action) = action.title?.toString()?.lowercase().orEmpty()
+        val resume = actions.firstOrNull { a -> listOf("продолж", "возобнов", "resume", "continue").any { it in title(a) } }
+        val pause = actions.firstOrNull { a -> listOf("пауза", "pause").any { it in title(a) } }
+        val cancel = actions.firstOrNull { a -> listOf("отмена", "cancel").any { it in title(a) } }
+        val paused = resume != null
+        val remaining = remoteTimerRemaining(n, paused) ?: return
+        if (remaining <= 0L) return
+        val total = maxOf(originTimerTotals[key] ?: 0L, remaining)
+        originTimerTotals[key] = total
+        val now = System.currentTimeMillis()
+        val timerActions = buildList {
+            (resume ?: pause)?.actionIntent?.let { intent ->
+                add(IslandAction(TimerPresenter.ACTION_TOGGLE, if (paused) "Resume" else "Pause",
+                    if (paused) Glyph.PLAY else Glyph.PAUSE) { Launch.send(context, intent) })
+            }
+            cancel?.actionIntent?.let { intent ->
+                add(IslandAction(TimerPresenter.ACTION_SECONDARY, "Cancel", Glyph.CLOSE,
+                    collapses = true) { Launch.send(context, intent) })
+            }
+        }
+        engine.post(
+            IslandEvent(
+                id = originTimerId(key),
+                source = EventSource.TIMER,
+                type = EventType.TIMER,
+                timestamp = now,
+                persistent = true,
+                title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty().ifBlank { "Timer" },
+                icon = Glyph.TIMER,
+                actions = timerActions,
+                dismissible = false,
+                contentKey = if (paused) "origin-paused" else "origin-running",
+                tapAction = IslandAction("origin.timer.open", "Open clock") {
+                    Launch.send(context, n.contentIntent) || Launch.openApp(context, ORIGIN_CLOCK_PACKAGE)
+                },
+                payload = TimerPayload(sbn.id.toLong(), "Timer", total, now + remaining,
+                    if (paused) remaining else 0L, paused, false, 0L),
+            )
+        )
+    }
+
+    /** Read only the clock's visible custom view; no duplicate countdown is kept in Island. */
+    private fun remoteTimerRemaining(n: Notification, paused: Boolean): Long? {
+        val remote = n.bigContentView ?: n.contentView ?: return null
+        val root = try { remote.apply(context, FrameLayout(context)) } catch (_: Exception) { return null }
+        var chronometerMs: Long? = null
+        var textMs: Long? = null
+        fun visit(view: View) {
+            if (view.visibility != View.VISIBLE) return
+            if (view is Chronometer && view.isCountDown) {
+                val value = view.base - SystemClock.elapsedRealtime()
+                if (value in 1L..604_800_000L) chronometerMs = value
+            }
+            if (view is TextView) {
+                val match = TIMER_TIME.find(view.text?.toString().orEmpty())
+                if (match != null) {
+                    val hours = match.groupValues[1].toLongOrNull() ?: 0L
+                    val minutes = match.groupValues[2].toLongOrNull() ?: 0L
+                    val seconds = match.groupValues[3].toLongOrNull() ?: 0L
+                    val value = ((hours * 60L + minutes) * 60L + seconds) * 1000L
+                    if (value in 1L..604_800_000L) textMs = value
+                }
+            }
+            if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
+        }
+        visit(root)
+        return if (paused) textMs ?: chronometerMs else chronometerMs ?: textMs
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -680,6 +772,7 @@ class NotificationProcessor(
         return images.put(key, bmp)
     }
 
+    private fun originTimerId(key: String) = "origin-timer:$key"
     private fun alertId(key: String) = "notif:$key"
     private fun callId(key: String) = "call:$key"
     private fun navId(key: String) = "nav:$key"
@@ -687,6 +780,9 @@ class NotificationProcessor(
     private fun progressId(key: String) = "progress:$key"
 
     companion object {
+        private const val ORIGIN_CLOCK_PACKAGE = "com.android.BBKClock"
+        private const val ORIGIN_TIMER_ID = 999
+        private val TIMER_TIME = Regex("""(?<!\d)(?:(\d{1,2}):)?(\d{1,2}):([0-5]\d)(?!\d)""")
         private const val ICON_PX = 144
         private const val AVATAR_PX = 96
         private const val MAX_SENDERS = 3
